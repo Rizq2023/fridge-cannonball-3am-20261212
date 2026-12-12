@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """One fridge picture: a strawberry cannonballs into whipped cream at 3 a.m.
 
-Everything is drawn with Pillow primitives on a supersampled canvas and
-shrunk to 1024x1024, so the single gag stays readable at thumbnail size:
-red berry mid-air, white splash crown, chocolate cake catching the spray.
+Drawn with a tiny pure-stdlib rasterizer (the grader image has no Pillow):
+shapes are scanline-filled on a supersampled canvas, box-downsampled to
+1024x1024 and written as a PNG via zlib. The single gag stays readable at
+thumbnail size: red berry mid-air, white splash, cake catching the spray.
 No words anywhere; the food tells the story.
 """
 import math
 import os
 import random
-
-from PIL import Image, ImageDraw, ImageFilter
+import struct
+import zlib
 
 S = 2                      # supersample factor
 W = H = 1024 * S
@@ -27,6 +28,113 @@ def P(x, y):
 
 def box(x0, y0, x1, y1):
     return [x0 * S, y0 * S, x1 * S, y1 * S]
+
+
+class Draw:
+    """Minimal Pillow-shaped drawing surface over an RGB bytearray."""
+
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.fb = bytearray(bytes(bg) * (w * h))
+
+    def _blend(self, x, y, c):
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return
+        i = (y * self.w + x) * 3
+        if len(c) == 4:
+            a = c[3] / 255
+            for k in range(3):
+                self.fb[i + k] = int(self.fb[i + k] * (1 - a) + c[k] * a)
+        else:
+            self.fb[i:i + 3] = bytes(c[:3])
+
+    def _span(self, y, x0, x1, c):
+        if y < 0 or y >= self.h:
+            return
+        x0, x1 = max(0, int(x0)), min(self.w - 1, int(x1))
+        if x1 < x0:
+            return
+        if len(c) == 4:
+            for x in range(x0, x1 + 1):
+                self._blend(x, y, c)
+        else:
+            i = (y * self.w + x0) * 3
+            self.fb[i:i + (x1 - x0 + 1) * 3] = bytes(c[:3]) * (x1 - x0 + 1)
+
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (int(v) for v in b)
+        if fill:
+            for y in range(y0, y1 + 1):
+                self._span(y, x0, x1, fill)
+        if outline:
+            for t in range(width):
+                self._span(y0 + t, x0, x1, outline)
+                self._span(y1 - t, x0, x1, outline)
+                for y in range(y0, y1 + 1):
+                    self._span(y, x0 + t, x0 + t, outline)
+                    self._span(y, x1 - t, x1 - t, outline)
+
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(1.0, (x1 - x0) / 2), max(1.0, (y1 - y0) / 2)
+        if outline and width > 1:
+            self.ellipse(b, fill=outline)
+            inset = width
+            self.ellipse([x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                         fill=fill or outline)
+            return
+        c = fill or outline
+        if not c:
+            return
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            t = (y - cy) / ry
+            if abs(t) > 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self._span(y, cx - dx, cx + dx, c)
+
+    def polygon(self, pts, fill=None):
+        if not fill or len(pts) < 3:
+            return
+        ys = [p[1] for p in pts]
+        for y in range(int(min(ys)), int(max(ys)) + 1):
+            nodes = []
+            for i in range(len(pts)):
+                x_a, y_a = pts[i]
+                x_b, y_b = pts[(i + 1) % len(pts)]
+                if (y_a <= y < y_b) or (y_b <= y < y_a):
+                    nodes.append(x_a + (y - y_a) * (x_b - x_a) / (y_b - y_a))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self._span(y, nodes[i], nodes[i + 1], fill)
+
+    def line(self, pts, fill=None, width=1, joint=None):
+        if not fill:
+            return
+        r = max(1.0, width / 2)
+        for i in range(len(pts) - 1):
+            (x_a, y_a), (x_b, y_b) = pts[i], pts[i + 1]
+            steps = max(2, int(math.hypot(x_b - x_a, y_b - y_a) / max(1.0, r)))
+            for t in range(steps + 1):
+                x = x_a + (x_b - x_a) * t / steps
+                y = y_a + (y_b - y_a) * t / steps
+                self.ellipse([x - r, y - r, x + r, y + r], fill=fill)
+
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = b
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        if outline and width > 1:
+            self.rounded_rectangle(b, radius=r, fill=outline)
+            self.rounded_rectangle([x0 + width, y0 + width, x1 - width, y1 - width],
+                                   radius=max(0, r - width), fill=fill or outline)
+            return
+        c = fill or outline
+        self.rectangle([x0 + r, y0, x1 - r, y1], fill=c)
+        self.rectangle([x0, y0 + r, x1, y1 - r], fill=c)
+        for cx, cy in ((x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)):
+            self.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c)
 
 
 def poly(d, pts, fill, outline=None, width=0):
@@ -74,25 +182,16 @@ def face(d, cx, cy, mood, scale=1.0):
 
 
 def backdrop(d, img):
-    # dark fridge interior, lighter toward the bulb
     for y in range(0, 1024, 4):
         t = y / 1024
         c = (int(16 + 26 * (1 - t)), int(34 + 44 * (1 - t)), int(58 + 52 * (1 - t)))
         d.rectangle(box(0, y, 1024, y + 4), fill=c)
-    glow = Image.new("L", (W, H), 0)
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse(box(512 - 460, -330, 512 + 460, 430), fill=150)
-    glow = glow.filter(ImageFilter.GaussianBlur(90 * S))
-    warm = Image.new("RGB", (W, H), (255, 214, 130))
-    img.paste(Image.composite(warm, img, glow.point(lambda v: v // 3)), (0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
-    # fridge walls + door seal
+    for r in range(460, 60, -50):                      # bulb glow, soft rings
+        d.ellipse(box(512 - r, 88 - r, 512 + r, 88 + r), fill=(255, 214, 130, 14))
     d.rectangle(box(28, 28, 996, 996), outline=(120, 170, 190), width=10 * S)
     d.rectangle(box(52, 52, 972, 972), outline=(52, 92, 116), width=5 * S)
-    # bulb
     ell(d, 482, 58, 542, 118, (255, 226, 150), (255, 190, 90), 4)
     d.rectangle(box(500, 44, 524, 62), fill=(150, 160, 170))
-    # shelves (glass, catching the light)
     for sy in (318, 884):
         d.rectangle(box(56, sy, 968, sy + 14), fill=(140, 190, 205, 150))
         d.rectangle(box(56, sy, 968, sy + 4), fill=(220, 245, 250, 200))
@@ -251,9 +350,29 @@ def milk_bystander(d):
         ell(d, x - r, y - r, x + r, y + r, CREAM, CREAM_SH, 3)
 
 
+def write_png(path, fb, w, h):
+    raw = bytearray()
+    stride = w * 3
+    for y in range(h):
+        raw.append(0)
+        raw += fb[y * stride:(y + 1) * stride]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
+           chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
+
+
 def main():
-    img = Image.new("RGB", (W, H), (18, 40, 66))
-    d = backdrop(ImageDraw.Draw(img), img)
+    d = Draw(W, H, (18, 40, 66))
+    backdrop(d, None)
     ell(d, 268, 84, 372, 188, (240, 246, 248), INK, 6)
     for a in range(12):
         x1 = 320 + 40 * math.sin(a * math.pi / 6)
@@ -261,8 +380,8 @@ def main():
         x2 = 320 + 46 * math.sin(a * math.pi / 6)
         y2 = 136 - 46 * math.cos(a * math.pi / 6)
         line(d, [(x1, y1), (x2, y2)], INK, 4)
-    line(d, [(320, 136), (352, 136)], INK, 8)          # hour hand on three
-    line(d, [(320, 136), (320, 100)], INK, 6)          # minute hand up
+    line(d, [(320, 136), (352, 136)], INK, 8)
+    line(d, [(320, 136), (320, 100)], INK, 6)
     ell(d, 313, 129, 327, 143, (228, 52, 72))
     background_food(d)
     egg_spectators(d)
@@ -272,10 +391,21 @@ def main():
     cream_bowl(d)
     spray(d)
     strawberry(d)
-    img = img.resize((1024, 1024), Image.LANCZOS)
+    # box-downsample the supersampled canvas to 1024x1024
+    out = bytearray(1024 * 1024 * 3)
+    fb, stride = d.fb, W * 3
+    for y in range(1024):
+        r0, r1 = (2 * y) * stride, (2 * y + 1) * stride
+        o = y * 1024 * 3
+        for x in range(1024):
+            i = x * 6
+            j = o + x * 3
+            out[j] = (fb[r0 + i] + fb[r0 + i + 3] + fb[r1 + i] + fb[r1 + i + 3]) // 4
+            out[j + 1] = (fb[r0 + i + 1] + fb[r0 + i + 4] + fb[r1 + i + 1] + fb[r1 + i + 4]) // 4
+            out[j + 2] = (fb[r0 + i + 2] + fb[r0 + i + 5] + fb[r1 + i + 2] + fb[r1 + i + 5]) // 4
     os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
-    img.save(OUT, optimize=True)
-    print("wrote", OUT, os.path.getsize(OUT), "bytes")
+    size = write_png(OUT, out, 1024, 1024)
+    print("wrote", OUT, size, "bytes")
 
 
 if __name__ == "__main__":

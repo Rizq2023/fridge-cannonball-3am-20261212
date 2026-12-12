@@ -16,7 +16,7 @@ The wall clock says three, because of course it does.
 python3 -P -s main.py
 ```
 
-The program draws the whole scene with Pillow primitives on a
+The program draws the whole scene with a tiny pure-stdlib rasterizer on a
 supersampled canvas, shrinks it to 1024x1024, and writes
 `/output/entry.png` (override the destination with `ENTRY_OUT`).
 No text, no panels, no borrowed artwork: one frame, one joke.
